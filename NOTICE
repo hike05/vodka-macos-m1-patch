@@ -1,0 +1,41 @@
+VODKA M1 Light
+Modified by hike05 on 2026-12-19 for VODKA for macOS.
+Distributed under GPL-3.0-or-later, without warranty.
+
+Base source and context lines
+mathiash98/vodka-macos at b6791c379ffcee1f2791a738a9ad370e732dcdc0
+https://github.com/mathiash98/vodka-macos
+Copyright remains with the respective upstream contributors.
+
+Adapted source
+Dhwaj1108/WinMac-16GB at c5e5aa9f6ff596ead3bf9637c83151fe4a88ffa1
+https://github.com/Dhwaj1108/WinMac-16GB
+  crates/winmac-gpu/src/ambient.rs
+  crates/winmac-gpu/src/ambient_set.rs
+  crates/winmac-shader/src/emit/lower/atomics.rs
+  crates/winmac-shader/src/emit/lower/mac.rs
+
+This patch integrates the fallback lighting pass and wide image atomic
+emulation into VODKA's GPU resources, draw path and shader emitter.
+The accompanying preset records the M1 Pro runtime settings.
+
+From the upstream WinMac NOTICE
+
+WinMac
+Copyright (C) 2026 WinMac contributors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. See LICENSE.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE.
+
+Modified work
+-------------
+WinMac is a modified version of earlier GPL-3.0-or-later compatibility-layer
+projects, combined and changed for Apple Silicon Macs from 2026 onward. The
+copyright of their authors in the parts that come from them is kept; this
+release carries no change to their licence.

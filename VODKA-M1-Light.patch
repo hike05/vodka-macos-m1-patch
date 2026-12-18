@@ -1,0 +1,1181 @@
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index 9912b78..9a36ef7 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -1750,7 +1750,7 @@ fn sanitize_compute_texture(b: &Texture) -> Texture {
+     Texture { sync: [sb, sa], access: [ab, aa], layout: [lb, la], ..*b }
+ }
+ 
+-pub(crate) fn after_histogram_clear(list: &HostList) {
++pub(crate) fn after_compute_write(list: &HostList) {
+     let global = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] };
+     record(&list.list7, &[global], &[]);
+ }
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index af3d093..28bd618 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -7143,6 +7143,13 @@ impl State {
+                 );
+             }
+             for &(slot, param) in &stage.root_uavs {
++                if slot == larp_shader::emit::SLOT_ATOMIC_LOCKS {
++                    let Some(address) = crate::atomic_locks::address(list) else { return false };
++                    // SAFETY: the matching root parameter is a volatile raw UAV.
++                    // All lists retain the same device-lifetime lock table.
++                    unsafe { self.sent.set(list, compute, param, Arg::Uav, address) };
++                    continue;
++                }
+                 if crate::rt::is_positions_slot(slot) {
+                     // Ours: the positions' pool, or the instance array of the top level bound
+                     // to structure view k (`crate::rt`; a replacement that declares positions).
+@@ -7917,8 +7924,40 @@ impl State {
+         #[cfg(feature = "diagnostics")]
+         self.note_views(list, true, None);
+         inc_dispatched();
++        self.after_compute(list, p);
++    }
++
++    /// The title keeps its output in UAV layout between dispatch and barrier.
++    /// Only touch views the current compute program actually binds.
++    fn after_compute(&mut self, list: &HostList, p: &HostPipeline) {
+         if crate::pipeline::orders_histogram(self.pipeline as This) {
+-            crate::barriers::after_histogram_clear(list);
++            crate::barriers::after_compute_write(list);
++        }
++        let Some(role) = crate::pipeline::ambient_role(self.pipeline as This) else { return };
++        let Some(stage) = p.stages.first() else { return };
++        let image = |kind: ResourceType, (slot, offset): (u8, u32)| {
++            stage.translated().used.iter().find(|u| {
++                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
++            })?;
++            let &Root::Table(table) = self.roots_ref(true).get(usize::from(slot))? else { return None };
++            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
++            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
++            match (view, kind) {
++                (View::Unordered(r, ..), ResourceType::Uav) | (View::Shader(r, _), ResourceType::Srv) if r != 0 => Some(r),
++                _ => None,
++            }
++        };
++        let Some(output) = image(ResourceType::Uav, role.output()) else {
++            once!("ambient light: output table slot not found");
++            return;
++        };
++        let depth = match role {
++            crate::ambient::Role::Diffuse => image(ResourceType::Srv, crate::ambient::DEPTH),
++            crate::ambient::Role::Reflections => None,
++        };
++        if crate::ambient::record(list, role, output, depth) {
++            // The pass sets its own descriptor heap, compute root and pipeline.
++            self.after_foreign(list);
+         }
+     }
+ 
+@@ -12552,9 +12591,7 @@ impl State {
+         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+         if kind == DISPATCH {
+             inc_dispatched();
+-            if crate::pipeline::orders_histogram(self.pipeline as This) {
+-                crate::barriers::after_histogram_clear(list);
+-            }
++            self.after_compute(list, p);
+         } else {
+             inc_drawn();
+         }
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index d0b5083..a9a3514 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2265,6 +2265,7 @@ pub fn require_gameplay_device() -> Result<(), &'static str> {
+     PREWARMED.call_once(|| {
+         crate::query::prewarm(8);
+         crate::detile_gpu::prewarm();
++        crate::ambient::prewarm(host);
+         if heap_scatter_on() {
+             let _ = HEAP_SCATTER.get_or_init(|| HeapScatter::init(host));
+         }
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 5a531c8..a8413d8 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -21,6 +21,8 @@ pub mod framewaits;
+ #[cfg(feature = "aftermath")]
+ mod aftermath;
+ mod allocators;
++mod ambient;
++mod atomic_locks;
+ mod askwhy;
+ mod texheap;
+ mod barriers;
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index 1aca5c5..dbd90bf 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -935,6 +935,11 @@ struct Pipeline {
+     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
+     builder: bool,
+     order_histogram: bool,
++    ambient: Option<crate::ambient::Role>,
++}
++
++pub(crate) fn ambient_role(this: This) -> Option<crate::ambient::Role> {
++    if this.is_null() { None } else { pipeline(this).ambient }
+ }
+ 
+ pub(crate) fn orders_histogram(this: This) -> bool {
+@@ -1193,6 +1198,8 @@ fn hand_out(
+         host,
+         quad,
+         builder,
++        ambient: shaders.iter().find(|s| s.stage == "compute")
++            .and_then(|s| crate::ambient::role(&s.container, &s.hash)),
+         order_histogram: larp_core::host::on_macos()
+             && shaders.iter().any(|s| s.stage == "compute" && clears_histogram(&s.container)),
+         shaders,
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 65ad5da..fbe4c05 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -1402,6 +1402,7 @@ impl HostPipeline {
+                     // address and its fault notes, ray tracing's).
+                     let tabled = if uav {
+                         !(slot == larp_shader::emit::SLOT_FAULTS
++                            || slot == larp_shader::emit::SLOT_ATOMIC_LOCKS
+                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+                             || crate::rt::is_positions_slot(slot))
+                     } else {
+diff --git a/crates/larp-shader/src/emit/key.rs b/crates/larp-shader/src/emit/key.rs
+index a7b4883..46e164b 100644
+--- a/crates/larp-shader/src/emit/key.rs
++++ b/crates/larp-shader/src/emit/key.rs
+@@ -32,6 +32,7 @@ pub fn manifest() -> Option<&'static Manifest> {
+ }
+ 
+ pub const LATER_SWITCHES: &[&str] = &[
++    "LARP_ATOMIC_LOCKS",
+     "LARP_HOST_FLOAT",
+     "LARP_AMD_FAST_FP",
+     "LARP_KILLS_GO_ON",
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 7d81c9d..6ee1688 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -30,6 +30,8 @@ mod rayquery;
+ /// Typed buffer accesses that move 16-bit halves, a child module likewise.
+ #[path = "halves.rs"]
+ mod halves;
++#[path = "atomics.rs"]
++mod atomics;
+ /// A mesh program's own counts (`LARP_MESH_EXACT`, [`super::meshexact`]), a child module likewise.
+ #[path = "meshcounts.rs"]
+ mod meshcounts;
+@@ -16213,7 +16215,6 @@ impl<'a> Lower<'a> {
+             let width = if wide { 2 } else { 1 };
+             let vals = self.vgprs(inst, data, if compare { 2 * width } else { width })?;
+             let (ty, component) = if wide {
+-                self.s.flags |= flags::INT64 | flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64;
+                 (self.s.m.int(64), 0x107) // one uint64_t in an R32G32_UINT view
+             } else {
+                 (self.s.t.i32, 0x105)
+@@ -16229,6 +16230,31 @@ impl<'a> Lower<'a> {
+             } else {
+                 original
+             };
++            if wide && super::atomic_locks() {
++                // A globally coherent uint2 view preserves both halves. Do not
++                // advertise either native 64-bit atomic capability to Metal.
++                let h = self.handle(site, src, false, (kind | 0x5000, 0x205))?;
++                let comparand = compare.then(|| self.join64(vals[2], vals[3]));
++                let at = self.begin_guarded(guard);
++                let mut locks = atomics::Emitter {
++                    s: &mut self.s,
++                    stage: self.x.native.stage,
++                    cur: self.cur,
++                };
++                let (lo, hi) = locks.locked_atomic64(h, &cs, coords, op, value, comparand, cache.glc);
++                self.cur = locks.cur;
++                if cache.glc {
++                    let old = self.end_guarded(at, &[(lo, vals[0]), (hi, vals[1])]);
++                    self.write(inst, Reg::V(reg), old[0], None);
++                    self.write(inst, Reg::V(reg + 1), old[1], None);
++                } else {
++                    self.end_guarded(at, &[]);
++                }
++                return Ok(());
++            }
++            if wide {
++                self.s.flags |= flags::INT64 | flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64;
++            }
+             let h = self.handle(site, src, false, (kind | 0x1000, component))?;
+             let mut args = vec![h];
+             let (intrinsic, opcode) = if compare {
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 53ba84d..57de6ab 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -68,7 +68,10 @@
+ //!
+ //! * **Texture atomics** use a scalar integer UAV. The host binds R32_UINT
+ //!   for 32-bit operations and R32G32_UINT for 64-bit operations. The latter
+-//!   require SM 6.6 atomic support on typed and descriptor-heap resources.
++//!   require SM 6.6 atomic support on typed and descriptor-heap resources
++//!   unless [`atomic_locks`] is enabled. That path uses a coherent uint2
++//!   image and a zeroed raw UAV at `u255`, space 1. Allocate one dword
++//!   per lock and one extra dword for the count of timed-out attempts.
+ //!
+ //! Entry points: [`translate`] (container bytes as the title passes them
+ //! at pipeline creation → [`HostShader`]), [`emit`] (the same with the
+@@ -161,6 +164,7 @@ pub use shader::{
+     VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,
+     view_heap_limit, view_title_limit,
+ };
++pub use shader::{ATOMIC_LOCKS, ATOMIC_LOCKS_GAVE_UP_AT, SLOT_ATOMIC_LOCKS};
+ pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+ pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
+ pub use f16native::{
+@@ -185,6 +189,13 @@ pub fn host_metal() -> bool {
+     HOST_METAL.load(std::sync::atomic::Ordering::Relaxed)
+ }
+ 
++/// Use WinMac-style 32-bit lock words for wide image atomics on Metal.
++/// The host sets this switch before either shader preparation or play.
++pub fn atomic_locks() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    host_metal() && *ENABLED.get_or_init(|| std::env::var("LARP_ATOMIC_LOCKS").as_deref() == Ok("1"))
++}
++
+ /// The loop limit without an override: 2^20.
+ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
+ 
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index b5d9608..eaeaf01 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -239,6 +239,13 @@ pub fn mesh_report_slot() -> u32 {
+ pub const SLOT_MEMORY: u8 = 254;
+ /// See [`SLOT_MEMORY`].
+ pub const SLOT_FAULTS: u8 = 253;
++
++/// Raw globally coherent root UAV reserved for Metal's emulated image atomics.
++pub const SLOT_ATOMIC_LOCKS: u8 = 255;
++/// Number of 32-bit locks, indexed by a masked hash of the texel coordinates.
++pub const ATOMIC_LOCKS: u32 = 1 << 16;
++/// Byte offset of the timeout counter following the lock words.
++pub const ATOMIC_LOCKS_GAVE_UP_AT: u32 = ATOMIC_LOCKS * 4;
+ /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
+ pub const MEMORY_PAGES: u32 = 1 << 21;
+ /// Dwords of the [`SLOT_FAULTS`] buffer.
+@@ -836,7 +843,8 @@ impl Shader {
+             217,
+             &[bind, r, f],
+         );
+-        let h = self.annotate(block, h, 11 | 0x1000, 0);
++        let coherent = if slot == SLOT_ATOMIC_LOCKS { 0x4000 } else { 0 };
++        let h = self.annotate(block, h, 11 | 0x1000 | coherent, 0);
+         self.flags |= flags::RAW_BUFFERS;
+         self.root_uavs.push((slot, h));
+         h
+@@ -1311,6 +1319,12 @@ impl Shader {
+                 let first = list.len();
+                 for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
+                     let n = first + n;
++                    let coherent = if slot == SLOT_ATOMIC_LOCKS {
++                        let yes = self.m.bool(true);
++                        self.m.md_value(yes)
++                    } else {
++                        no
++                    };
+                     let ops = vec![
+                         Some(i32c(&mut self, n as u32)),
+                         Some(self.m.md_value(u)),
+@@ -1319,7 +1333,7 @@ impl Shader {
+                         Some(i32c(&mut self, u32::from(slot))),
+                         Some(i32c(&mut self, 1)),
+                         Some(i32c(&mut self, 11)),
+-                        Some(no),
++                        Some(coherent),
+                         Some(no),
+                         Some(no),
+                         None,
+diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
+new file mode 100644
+index 0000000..fda1ece
+--- /dev/null
++++ b/crates/larp-gpu/src/ambient.rs
+@@ -0,0 +1,348 @@
++//! WinMac-16GB's constant fallback for indirect diffuse light (ambient.rs and
++//! ambient_set.rs, GPL-3.0). Run only when explicitly selected with RT off.
++//! Read the depth the resolve just used, and replace the probe history in
++//! place before the title consumes it. No texture references cross frames.
++use std::sync::{Arc, Mutex, Once, OnceLock};
++
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++use windows::core::s;
++
++use crate::host::{Host, HostList};
++use crate::resource::HostTexture;
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(crate) enum Role {
++    Diffuse,
++    Reflections,
++}
++
++impl Role {
++    // Locations from WinMac's ambient_set, in (root slot, dword offset).
++    // The caller additionally checks the translated shader's actual bindings.
++    pub(crate) fn output(self) -> (u8, u32) {
++        match self {
++            Self::Diffuse => (1, 176),
++            Self::Reflections => (1, 40),
++        }
++    }
++}
++
++pub(crate) const DEPTH: (u8, u32) = (0, 464);
++
++fn identify(container: &[u8]) -> Option<Role> {
++    let contains = |b: &[u8]| container.windows(b.len()).any(|w| w == b);
++    if contains(b"CS_ScreenProbes_TemporalResolve") {
++        Some(Role::Diffuse)
++    } else if contains(b"CS_UpdateHistory") {
++        Some(Role::Reflections)
++    } else {
++        None
++    }
++}
++
++pub(crate) fn role(bytes: &[u8], hash: &str) -> Option<Role> {
++    let pass = PASS.get()?.as_ref()?;
++    let role = identify(bytes)?;
++    if role == Role::Reflections && pass.reflect <= 0.0 {
++        return None;
++    }
++    tracing::info!(hash, ?role, "ambient light: matched compute program");
++    Some(role)
++}
++
++const SLOTS: u32 = 256;
++const WORDS: usize = 12;
++struct Pass {
++    root: ID3D12RootSignature,
++    pso: ID3D12PipelineState,
++    views: ID3D12DescriptorHeap,
++    step: u32,
++    level: f32,
++    reflect: f32,
++    floor: f32,
++    shade: f32,
++    free: Mutex<Vec<u32>>,
++}
++
++static PASS: OnceLock<Option<Pass>> = OnceLock::new();
++
++// A descriptor pair cannot be rewritten until its recorded list is recycled.
++struct Pair(&'static Pass, u32);
++impl Drop for Pair {
++    fn drop(&mut self) {
++        self.0
++            .free
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .push(self.1);
++    }
++}
++
++fn setting(name: &str, fallback: f32) -> f32 {
++    std::env::var(name)
++        .ok()
++        .and_then(|v| v.trim().parse::<f32>().ok())
++        .filter(|v| v.is_finite() && *v >= 0.0)
++        .unwrap_or(fallback)
++}
++
++/// Create the shader-visible heap before any other thread submits a list.
++pub(crate) fn prewarm(host: &Host) {
++    if std::env::var("LARP_AMBIENT").as_deref() != Ok("1")
++        || std::env::var("LARP_RT").as_deref() != Ok("off")
++    {
++        return;
++    }
++    PASS.get_or_init(|| {
++        make(host)
++            .inspect(|p| {
++                tracing::info!(
++                    level = p.level,
++                    reflect = p.reflect,
++                    floor = p.floor,
++                    shade = p.shade,
++                    "ambient light: LARP_AMBIENT=1, constant fallback ready"
++                )
++            })
++            .inspect_err(|e| tracing::warn!(error = %e, "ambient light: failed to create pass"))
++            .ok()
++    });
++}
++
++fn make(host: &Host) -> windows::core::Result<Pass> {
++    let device = &host.device;
++    let code = crate::host::compile(include_str!("ambient.hlsl"), s!("main"), s!("cs_5_1"))?;
++    let ranges = [
++        D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
++        D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
++    ]
++    .map(|kind| D3D12_DESCRIPTOR_RANGE {
++        RangeType: kind,
++        NumDescriptors: 1,
++        BaseShaderRegister: 0,
++        RegisterSpace: 0,
++        OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
++    });
++    let table = D3D12_ROOT_PARAMETER {
++        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
++        Anonymous: D3D12_ROOT_PARAMETER_0 {
++            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
++                NumDescriptorRanges: ranges.len() as u32,
++                pDescriptorRanges: ranges.as_ptr(),
++            },
++        },
++        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++    };
++    let root = crate::host::root_signature_from_params(
++        device,
++        &[crate::host::root_param_constants(0, WORDS as u32), table],
++    )?;
++    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
++    let reflect = setting("LARP_AMBIENT_REFLECT", 0.5);
++    // SAFETY: the root and shader are live, and the descriptor count covers all pairs.
++    unsafe {
++        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
++            pRootSignature: std::mem::transmute_copy(&root),
++            CS: D3D12_SHADER_BYTECODE {
++                pShaderBytecode: code.as_ptr().cast(),
++                BytecodeLength: code.len(),
++            },
++            ..Default::default()
++        })?;
++        let views = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++            Type: kind,
++            NumDescriptors: SLOTS * 2,
++            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
++            NodeMask: 0,
++        })?;
++        Ok(Pass {
++            root,
++            pso,
++            views,
++            step: device.GetDescriptorHandleIncrementSize(kind),
++            level: setting("LARP_AMBIENT_LEVEL", 0.6),
++            reflect,
++            floor: setting("LARP_AMBIENT_REFLECT_FLOOR", 0.15).min(reflect),
++            shade: setting("LARP_AMBIENT_SHADE", 1.0),
++            free: Mutex::new((0..SLOTS).rev().collect()),
++        })
++    }
++}
++
++/// Keep only existing host textures. A missing view must not trigger creation
++/// of a fresh texture with unknown state instead of the title's bound image.
++fn texture(address: usize) -> Option<Arc<HostTexture>> {
++    let held = crate::resource::held_texture(address)?;
++    crate::resource::host_copy_made(held.get())
++}
++
++pub(crate) fn record(list: &HostList, role: Role, image: usize, depth: Option<usize>) -> bool {
++    let Some(pass) = PASS.get().and_then(Option::as_ref) else {
++        return false;
++    };
++    let Some(host) = crate::host::host() else {
++        return false;
++    };
++    let Some(light) = texture(image) else {
++        static WARN: Once = Once::new();
++        WARN.call_once(|| tracing::warn!(?role, "ambient light: no live output texture"));
++        return false;
++    };
++    // SAFETY: the host texture is held through inspection and recording.
++    let d = unsafe { light.texture.GetDesc() };
++    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
++        || d.DepthOrArraySize != 1
++        || d.SampleDesc.Count != 1
++        || !d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
++        || !(d.Format == DXGI_FORMAT_R32_TYPELESS
++            || d.Format == DXGI_FORMAT_R32_UINT
++            || light.casts().contains(&(DXGI_FORMAT_R32_UINT.0 as u32)))
++    {
++        static WARN: Once = Once::new();
++        WARN.call_once(|| {
++            tracing::warn!(
++                ?role,
++                format = d.Format.0,
++                flags = d.Flags.0,
++                "ambient light: incompatible output"
++            )
++        });
++        return false;
++    }
++    let depth = depth.and_then(texture).filter(|t| {
++        // SAFETY: a strong reference is held during inspection.
++        let z = unsafe { t.texture.GetDesc() };
++        z.Format == DXGI_FORMAT_R32G8X24_TYPELESS
++            && z.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
++            && z.DepthOrArraySize == 1
++            && z.SampleDesc.Count == 1
++            && (z.Width, z.Height) == (d.Width, d.Height)
++    });
++    let Some(index) = pass.free.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
++        static WARN: Once = Once::new();
++        WARN.call_once(|| tracing::warn!("ambient light: descriptor pool exhausted"));
++        return false;
++    };
++    list.hold(Box::new(Pair(pass, index)));
++    list.keep(&light.texture);
++    if let Some(depth) = &depth {
++        list.keep(&depth.texture);
++    }
++    let offset = index * 2 * pass.step;
++    let width = d.Width as u32;
++    let height = d.Height;
++    let held = if role == Role::Reflections {
++        pass.reflect
++    } else {
++        0.0
++    };
++    let shade = if depth.is_some() { pass.shade } else { 0.0 };
++    let words: [u32; WORDS] = [
++        pass.level.to_bits(),
++        1f32.to_bits(),
++        0.98f32.to_bits(),
++        0.94f32.to_bits(),
++        shade.to_bits(),
++        0.6f32.to_bits(),
++        0.1f32.to_bits(),
++        0.45f32.to_bits(),
++        held.to_bits(),
++        pass.floor.to_bits(),
++        width,
++        height,
++    ];
++    list.note_gpu_commands(|| false);
++    crate::barriers::after_compute_write(list);
++    // SAFETY: dispatch on the title's open list, with its UAV and depth SRV still
++    // in the same layouts. The list retains both textures and the descriptor pair.
++    unsafe {
++        let cpu = pass.views.GetCPUDescriptorHandleForHeapStart();
++        let gpu = pass.views.GetGPUDescriptorHandleForHeapStart();
++        let at = D3D12_CPU_DESCRIPTOR_HANDLE {
++            ptr: cpu.ptr + offset as usize,
++        };
++        let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
++            Format: DXGI_FORMAT_R32_UINT,
++            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
++            ..Default::default()
++        };
++        host.device.CreateUnorderedAccessView(
++            &light.texture,
++            None::<&ID3D12Resource>,
++            Some(&view),
++            at,
++        );
++        let seen = D3D12_SHADER_RESOURCE_VIEW_DESC {
++            Format: DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
++            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
++            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++                Texture2D: D3D12_TEX2D_SRV {
++                    MipLevels: 1,
++                    ..Default::default()
++                },
++            },
++        };
++        let beside = D3D12_CPU_DESCRIPTOR_HANDLE {
++            ptr: at.ptr + pass.step as usize,
++        };
++        host.device.CreateShaderResourceView(
++            depth.as_ref().map(|t| &t.texture),
++            Some(&seen),
++            beside,
++        );
++        let l = &list.list;
++        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
++        l.SetComputeRootSignature(&pass.root);
++        l.SetPipelineState(&pass.pso);
++        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
++        l.SetComputeRootDescriptorTable(
++            1,
++            D3D12_GPU_DESCRIPTOR_HANDLE {
++                ptr: gpu.ptr + u64::from(offset),
++            },
++        );
++        l.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
++    }
++    crate::barriers::after_compute_write(list);
++    static DIFFUSE: Once = Once::new();
++    static REFLECTIONS: Once = Once::new();
++    match role {
++        Role::Diffuse => DIFFUSE.call_once(|| {
++            tracing::info!(
++                width,
++                height,
++                shade,
++                level = pass.level,
++                "ambient light: diffuse pass recorded"
++            )
++        }),
++        Role::Reflections => REFLECTIONS
++            .call_once(|| tracing::info!(width, height, held, "ambient light: reflections held")),
++    }
++    true
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn only_the_probe_resolve_and_history_update_are_targeted() {
++        assert_eq!(
++            identify(b"\0CS_ScreenProbes_TemporalResolve_Wrapped"),
++            Some(Role::Diffuse)
++        );
++        assert_eq!(
++            identify(b"CS_UpdateHistory_Wrapped"),
++            Some(Role::Reflections)
++        );
++        assert_eq!(identify(b"CS_ScreenProbes_Gather"), None);
++    }
++    #[test]
++    fn ambient_pass_builds() {
++        if let Some(host) = crate::host::host() {
++            make(host).expect("ambient light shader and descriptor heap");
++        }
++    }
++}
+diff --git a/crates/larp-gpu/src/ambient.hlsl b/crates/larp-gpu/src/ambient.hlsl
+new file mode 100644
+index 0000000..ac97e13
+--- /dev/null
++++ b/crates/larp-gpu/src/ambient.hlsl
+@@ -0,0 +1,74 @@
++// Adapted from WinMac-16GB's ambient_set.rs (GPL-3.0).
++// The constant light path, with depth occlusion and capped reflection history.
++cbuffer Floor : register(b0) {
++    float level; float tint_r; float tint_g; float tint_b;
++    float strength; float radius; float near_z; float tan_y;
++    float held; float floor_part; uint width; uint height;
++};
++RWTexture2D<uint> light : register(u0);
++Texture2D<float> depth : register(t0);
++// The point seen at a texel, in metres from the eye (x right, y up, z away).
++float3 seen(int2 p, float2 size) {
++    float d = depth.Load(int3(clamp(p, int2(0, 0), (int2)size - 1), 0));
++    float z = near_z / max(d, 1e-7);
++    float2 ndc = ((float2)p + 0.5) / size * 2.0 - 1.0;
++    return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
++}
++// How much of the light from around reaches the texel: 1 in the open.
++float open_to_light(int2 p, float2 size) {
++    float3 c = seen(p, size);
++    if (c.z > 400.0) return 1.0;
++    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
++    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
++    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
++    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
++    float3 n = normalize(cross(dy, dx));
++    if (dot(n, c) > 0.0) n = -n;
++    float px = radius * size.y / (2.0 * tan_y * c.z);
++    if (px < 1.5) return 1.0;
++    px = min(px, 128.0);
++    float jitter = frac(52.9829189 * frac(dot((float2)p, float2(0.06711056, 0.00583715))));
++    float sum = 0.0;
++    const int N = 16;
++    for (int i = 0; i < N; i++) {
++        float a = i * 2.399963 + jitter * 6.2831853;
++        float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
++        float3 v = seen(p + (int2)round(o), size) - c;
++        float vv = dot(v, v);
++        float over = dot(v, n) - 0.004 * c.z - 0.005;
++        sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
++    }
++    return saturate(1.0 - strength * 2.0 * sum / N);
++}
++float3 unpack(uint v) {
++    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2((float)(v >> 27) - 24.0);
++}
++uint pack(float3 c) {
++    c = clamp(c, 0.0, 65408.0);
++    float most = max(c.r, max(c.g, c.b));
++    int e = clamp((int)floor(log2(max(most, 1e-9))) + 16, 0, 31);
++    float scale = exp2((float)(24 - e));
++    if (most * scale >= 511.5) { e = min(e + 1, 31); scale = exp2((float)(24 - e)); }
++    uint3 m = min((uint3)(c * scale + 0.5), 511u);
++    return m.r | (m.g << 9) | (m.b << 18) | ((uint)e << 27);
++}
++[numthreads(8, 8, 1)]
++void main(uint3 at : SV_DispatchThreadID) {
++    if (at.x >= width || at.y >= height) return;
++    float3 around = float3(tint_r, tint_g, tint_b) * level;
++    // The title reads this light as RGB9E5. Untraced probes can contain stale pixels.
++    if (held > 0.0) {
++        // Reflections: no brighter than a part of the light around.
++        const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
++        float3 seen_there = unpack(light[at.xy]);
++        float most = dot(around, LUMA) * held;
++        float has = dot(seen_there, LUMA);
++        float3 floor_light = around * floor_part;
++        if (has > most) light[at.xy] = pack(seen_there * (most / has));
++        else if (has < dot(floor_light, LUMA)) light[at.xy] = pack(floor_light);
++        return;
++    }
++    float open = 1.0;
++    if (strength > 0.0) open = open_to_light((int2)at.xy, float2(width, height));
++    light[at.xy] = pack(around * open);
++}
+diff --git a/crates/larp-gpu/src/atomic_locks.rs b/crates/larp-gpu/src/atomic_locks.rs
+new file mode 100644
+index 0000000..e599d03
+--- /dev/null
++++ b/crates/larp-gpu/src/atomic_locks.rs
+@@ -0,0 +1,59 @@
++//! Device-side lock table for WinMac's emulation of 64-bit image atomics.
++//! Dedicated root UAV, independent of title memory and the RT buffers.
++use std::sync::OnceLock;
++
++use larp_shader::emit::{ATOMIC_LOCKS, ATOMIC_LOCKS_GAVE_UP_AT, SLOT_ATOMIC_LOCKS};
++use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
++
++use crate::host::{self, HostList};
++
++const BYTES: u32 = ATOMIC_LOCKS_GAVE_UP_AT + 4;
++const _: () = {
++    assert!(ATOMIC_LOCKS.is_power_of_two());
++    assert!(ATOMIC_LOCKS_GAVE_UP_AT == 4 * ATOMIC_LOCKS);
++    assert!(SLOT_ATOMIC_LOCKS > crate::rt::SLOT_POOL);
++};
++
++// Use one table for every list, including concurrent compute and graphics.
++// Only the shader may touch the mapped words after initialization.
++fn create() -> Option<(ID3D12Resource, u64)> {
++    let (buffer, data) = host::host()?.shared_buffer(crate::hostmem::Pool::Bind, u64::from(BYTES))?;
++    host::name(&buffer, || "Metal image atomic locks".into());
++    // SAFETY: this is a fresh, CPU-mapped UAV with BYTES bytes, unpublished
++    // until the OnceLock below is initialized. The resource remains alive.
++    let address = unsafe {
++        std::ptr::write_bytes(data, 0, BYTES as usize);
++        buffer.GetGPUVirtualAddress()
++    };
++    if address == 0 {
++        return None;
++    }
++    tracing::info!(slot = SLOT_ATOMIC_LOCKS, locks = ATOMIC_LOCKS, "Metal: emulating 64-bit image atomics with 32-bit locks");
++    Some((buffer, address))
++}
++
++pub(crate) fn address(list: &HostList) -> Option<u64> {
++    static TABLE: OnceLock<Option<(ID3D12Resource, u64)>> = OnceLock::new();
++    let (buffer, address) = TABLE.get_or_init(|| {
++        let table = create();
++        if table.is_none() {
++            tracing::error!("Metal: failed to allocate lock UAV for 64-bit image atomics");
++        }
++        table
++    }).as_ref()?;
++    list.keep(buffer);
++    Some(*address)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn image_atomic_slot_is_private() {
++        assert!(!crate::rt::is_positions_slot(SLOT_ATOMIC_LOCKS));
++        assert_ne!(SLOT_ATOMIC_LOCKS, larp_shader::emit::SLOT_FAULTS);
++        assert_ne!(SLOT_ATOMIC_LOCKS, larp_shader::emit::sites::SLOT_RT_COUNTS);
++        assert_eq!(larp_shader::emit::root_dwords_of(0, &[], &[], &[SLOT_ATOMIC_LOCKS], 0), 2);
++    }
++}
+diff --git a/crates/larp-shader/src/emit/atomics.rs b/crates/larp-shader/src/emit/atomics.rs
+new file mode 100644
+index 0000000..473363a
+--- /dev/null
++++ b/crates/larp-shader/src/emit/atomics.rs
+@@ -0,0 +1,377 @@
++//! 64-bit image atomics through 32-bit lock words.
++//! Adapted from WinMac-16GB, winmac-shader/src/emit/lower/atomics.rs
++//! and lower/mac.rs (Dhwaj1108, c5e5aa9). This path has its own root
++//! UAV and runs the parallel rounds before the bounded serial retry.
++
++use super::*;
++
++pub(super) struct Emitter<'a> {
++    pub(super) s: &'a mut Shader,
++    pub(super) stage: HwStage,
++    pub(super) cur: usize,
++}
++
++impl Emitter<'_> {
++    /// A 64-bit image atomic `op` of `value` (cmpswap: replacing
++    /// `compare`) on the texel at `cs` of the globally coherent R32G32_UINT
++    /// view `h`, under a lock word. The wave's
++    /// lanes take turns in a loop over lane indices that every lane runs
++    /// alike: in its turn a lane takes its texel's lock, reads, writes and
++    /// frees it. Lanes of one wave never wait for each other's locks (that
++    /// never finishes on Apple GPUs), and the loop needs no wave operation
++    /// in divergent code (D3DMetal's return other lanes' values there).
++    /// Lanes first try their locks in parallel rounds. Only lanes still
++    /// waiting take turns. An unsigned maximum that returns no value
++    /// can skip the update when its upper dword is already too small.
++    /// Returns the old value's low and high dwords.
++    #[allow(clippy::too_many_arguments)]
++    pub(super) fn locked_atomic64(
++        &mut self,
++        h: V,
++        cs: &[V],
++        coords: usize,
++        op: &str,
++        value: V,
++        compare: Option<V>,
++        old_read: bool,
++    ) -> (V, V) {
++        let i32t = self.s.t.i32;
++        let i64t = self.s.m.int(64);
++        let void = self.s.t.void;
++        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
++        self.s.flags |= flags::WAVE_OPS | flags::TYPED_UAV_LOADS | flags::INT64;
++        let c = self.cur;
++        // The lock: a hash of the coordinates.
++        let mut hash = k(self, 0);
++        for (&x, m) in cs
++            .iter()
++            .take(coords)
++            .zip([0x9E37_79B1u32, 0x85EB_CA77, 0xC2B2_AE3D])
++        {
++            let m = k(self, m);
++            let x = self.s.m.bin(c, Bin::Mul, x, m);
++            hash = self.s.m.bin(c, Bin::Xor, hash, x);
++            let k15 = k(self, 15);
++            let r = self.s.m.bin(c, Bin::LShr, hash, k15);
++            hash = self.s.m.bin(c, Bin::Xor, hash, r);
++        }
++        let mask = k(self, crate::emit::ATOMIC_LOCKS - 1);
++        let slot = self.s.m.bin(c, Bin::And, hash, mask);
++        let k2 = k(self, 2);
++        let lock = self.s.m.bin(c, Bin::Shl, slot, k2);
++        let locks = self.s.root_uav_handle(crate::emit::SLOT_ATOMIC_LOCKS);
++        let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
++        let me = self
++            .s
++            .op(c, "waveGetLaneIndex", Attr::ReadNone, i32t, 111, &[]);
++        let lanes = self
++            .s
++            .op(c, "waveGetLaneCount", Attr::ReadNone, i32t, 112, &[]);
++        let iu = self.s.m.undef(i32t);
++        let (zero, one) = (k(self, 0), k(self, 1));
++        // The global unordered-access fence, with the group's where the
++        // stage has groups: DXIL validation refuses mode 10 in a pixel
++        // shader.
++        let fence_mode = if matches!(self.stage, HwStage::Cs | HwStage::Ms) {
++            2 | 8
++        } else {
++            2
++        };
++        let fence = k(self, fence_mode);
++        // Under the lock, in block `b`: fence, read, write, fence, free (only
++        // if `won`: past the bounded spin a lane goes on without it). The
++        // old value's low and high dwords.
++        let step = |l: &mut Self, b: usize, won: V| -> (V, V) {
++            l.s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
++            let mut args = vec![h, iu];
++            args.extend(cs);
++            args.extend([iu, iu, iu]);
++            let r = l.s.op(b, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args);
++            let lo = l.s.m.extract(b, r, 0);
++            let hi = l.s.m.extract(b, r, 1);
++            let l64 = l.s.m.cast(b, Cast::ZExt, lo, i64t);
++            let h64 = l.s.m.cast(b, Cast::ZExt, hi, i64t);
++            let k32 = l.s.m.int_const(i64t, 32);
++            let h64 = l.s.m.bin(b, Bin::Shl, h64, k32);
++            let old = l.s.m.bin(b, Bin::Or, l64, h64);
++            let m = &mut l.s.m;
++            let pick = |m: &mut Module, p: u8| {
++                let keep = m.cmp(b, p, old, value);
++                m.select(b, keep, old, value)
++            };
++            let new = match op {
++                "add" | "sub" => m.bin(b, Bin::Add, old, value),
++                "and" => m.bin(b, Bin::And, old, value),
++                "or" => m.bin(b, Bin::Or, old, value),
++                "xor" => m.bin(b, Bin::Xor, old, value),
++                "smin" => pick(m, pred::SLT),
++                "smax" => pick(m, pred::SGT),
++                "umin" => pick(m, pred::IULT),
++                "umax" => pick(m, pred::IUGT),
++                "swap" => value,
++                _ => {
++                    let same = m.cmp(b, pred::EQ, old, compare.expect("a compare value"));
++                    m.select(b, same, value, old)
++                }
++            };
++            let nlo = l.s.m.cast(b, Cast::Trunc, new, i32t);
++            let nhi = l.s.m.bin(b, Bin::LShr, new, k32);
++            let nhi = l.s.m.cast(b, Cast::Trunc, nhi, i32t);
++            let mut args = vec![h];
++            args.extend(cs);
++            // DXIL stores all four channels; an R32G32 view keeps two.
++            args.extend([nlo, nhi, nlo, nhi, l.s.m.i8(0xF)]);
++            l.s.op(b, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
++            l.s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
++            // One add either way: a lane that took the lock frees it (it
++            // holds 1, so all ones brings it to 0), and a lane that gave up
++            // counts itself at `ATOMIC_LOCKS_GAVE_UP_AT` instead.
++            let add = l.s.m.i32(0);
++            let count = l.s.m.i32(crate::emit::ATOMIC_LOCKS_GAVE_UP_AT);
++            let at = l.s.m.select(b, won, lock, count);
++            let all = l.s.m.i32(u32::MAX);
++            let by = l.s.m.select(b, won, all, one);
++            l.s.op(
++                b,
++                "atomicBinOp.i32",
++                Attr::NoUnwind,
++                i32t,
++                78,
++                &[locks, add, at, iu, iu, by],
++            );
++            (lo, hi)
++        };
++
++        // Rounds, before the turns: in each
++        // of a few rounds that every lane runs alike, every lane not yet done
++        // tries its lock once, and the lanes that take it read, write and
++        // free it in that round. No lane waits on a lock in a round, so lanes
++        // of one wave cannot wait for each other's, and their locks are all
++        // free again before the turns. Lanes whose locks differ finish in the
++        // first round together, where the turns run them one after another.
++        // Only lanes still not done take turns (a lane that met another of
++        // its wave on its lock, or one held from another wave in every
++        // round). In a pixel program helper lanes are done from the start:
++        // their writes and atomics are discarded, so a helper could never
++        // take a lock, and in its turn it would spin to the bound.
++        let (c, is, yes, olo0, ohi0) = {
++            let i1 = self.s.t.i1;
++            let mut start = if self.s.pixel {
++                self.s
++                    .op(c, "isHelperLane.i1", Attr::ReadOnly, i1, 221, &[])
++            } else {
++                self.s.m.bool(false)
++            };
++            // Only a strict inequality is sufficient: equal high dwords
++            // still require a locked comparison of both halves. This
++            // optimization assumes monotone writes by the title's umax passes.
++            if op == "umax" && !old_read {
++                let mut args = vec![h, iu];
++                args.extend(cs);
++                args.extend([iu, iu, iu]);
++                let read = self
++                    .s
++                    .op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args);
++                let current = self.s.m.extract(c, read, 1);
++                let shift = self.s.m.int_const(i64t, 32);
++                let high = self.s.m.bin(c, Bin::LShr, value, shift);
++                let high = self.s.m.cast(c, Cast::Trunc, high, i32t);
++                let above = self.s.m.cmp(c, pred::IUGT, current, high);
++                start = self.s.m.bin(c, Bin::Or, start, above);
++            }
++            let yes = self.s.m.bool(true);
++            let mut blocks = [0; 5];
++            for b in &mut blocks {
++                *b = self.s.m.new_block();
++            }
++            let [head, attempt, held, latch, done] = blocks;
++            self.s.m.terminate(c, Term::Br(head));
++            let round = self.s.m.phi(head, i32t);
++            let was = self.s.m.phi(head, i1);
++            let plo = self.s.m.phi(head, i32t);
++            let phi_ = self.s.m.phi(head, i32t);
++            let open = self.s.m.bin(head, Bin::Xor, was, yes);
++            self.s.m.terminate(head, Term::CondBr(open, attempt, latch));
++            let got = self.s.op(
++                attempt,
++                "atomicCompareExchange.i32",
++                Attr::NoUnwind,
++                i32t,
++                79,
++                &[locks, lock, iu, iu, zero, one],
++            );
++            let won = self.s.m.cmp(attempt, pred::EQ, got, zero);
++            self.s.m.terminate(attempt, Term::CondBr(won, held, latch));
++            let (lo, hi) = step(self, held, won);
++            self.s.m.terminate(held, Term::Br(latch));
++            let is = self.s.m.phi(latch, i1);
++            self.s
++                .m
++                .set_phi(is, vec![(yes, held), (was, head), (was, attempt)]);
++            let olo = self.s.m.phi(latch, i32t);
++            self.s
++                .m
++                .set_phi(olo, vec![(lo, held), (plo, head), (plo, attempt)]);
++            let ohi = self.s.m.phi(latch, i32t);
++            self.s
++                .m
++                .set_phi(ohi, vec![(hi, held), (phi_, head), (phi_, attempt)]);
++            let next = self.s.m.bin(latch, Bin::Add, round, one);
++            let rounds = k(self, 4);
++            let more = self.s.m.cmp(latch, pred::IULT, next, rounds);
++            self.s.m.set_phi(round, vec![(zero, c), (next, latch)]);
++            self.s.m.set_phi(was, vec![(start, c), (is, latch)]);
++            self.s.m.set_phi(plo, vec![(iu, c), (olo, latch)]);
++            self.s.m.set_phi(phi_, vec![(iu, c), (ohi, latch)]);
++            self.s.m.terminate(latch, Term::CondBr(more, head, done));
++            (done, is, yes, olo, ohi)
++        };
++
++        let mut blocks = [0; 5];
++        for b in &mut blocks {
++            *b = self.s.m.new_block();
++        }
++        let [head, spin, held, latch, done] = blocks;
++        // After the rounds only the lanes still not done take turns, in a
++        // branch the others skip: a wave whose lanes all finished in the
++        // rounds runs no turn at all (on D3DMetal the turns cost a wave
++        // about as much again as the rounds even when every turn is empty).
++        {
++            let open = self.s.m.bin(c, Bin::Xor, is, yes);
++            // A ballot where every lane has left the rounds, so a lane
++            // still in a round's held block (its lock not yet freed)
++            // reconverges before its wave-mates' turns: without it, on
++            // M1 and M2 GPUs the turns spun to the bound on a lock their
++            // own wave held. `open & any` is `open`.
++            // All four words, so lanes past 31 count on wider waves;
++            // `waveAnyTrue` in its place hung the rounds on an M1 Max.
++            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
++            let ballot = self
++                .s
++                .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[open]);
++            let mut w = self.s.m.extract(c, ballot, 0);
++            for i in 1..4 {
++                let wi = self.s.m.extract(c, ballot, i);
++                w = self.s.m.bin(c, Bin::Or, w, wi);
++            }
++            let any = self.s.m.cmp(c, pred::NE, w, zero);
++            let open = self.s.m.bin(c, Bin::And, open, any);
++            self.s.m.terminate(c, Term::CondBr(open, head, done));
++        }
++
++        // Head: lane `i`'s turn.
++        let i = self.s.m.phi(head, i32t);
++        let plo = self.s.m.phi(head, i32t);
++        let phi_ = self.s.m.phi(head, i32t);
++        let turn = self.s.m.cmp(head, pred::EQ, me, i);
++        self.s.m.terminate(head, Term::CondBr(turn, spin, latch));
++
++        // Spin, bounded by the stage: past the bound a
++        // lane goes on without the lock, and its step counts it.
++        let got = self.s.op(
++            spin,
++            "atomicCompareExchange.i32",
++            Attr::NoUnwind,
++            i32t,
++            79,
++            &[locks, lock, iu, iu, zero, one],
++        );
++        let won = self.s.m.cmp(spin, pred::EQ, got, zero);
++        let tries = self.s.m.phi(spin, i32t);
++        let more = self.s.m.bin(spin, Bin::Add, tries, one);
++        self.s.m.set_phi(tries, vec![(zero, head), (more, spin)]);
++        // Compute and mesh see heavier contention. Pixel shaders
++        // get a lower bound to avoid exceeding Metal's draw timeout.
++        let limit = k(
++            self,
++            if matches!(self.stage, HwStage::Cs | HwStage::Ms) {
++                1 << 22
++            } else {
++                1 << 16
++            },
++        );
++        let out = self.s.m.cmp(spin, pred::IUGE, more, limit);
++        let leave = self.s.m.bin(spin, Bin::Or, won, out);
++        self.s.m.terminate(spin, Term::CondBr(leave, held, spin));
++
++        // Held: fence, read, write, fence, free.
++        let (lo, hi) = step(self, held, won);
++        self.s.m.terminate(held, Term::Br(latch));
++
++        // Latch: the next lane.
++        let olo = self.s.m.phi(latch, i32t);
++        self.s.m.set_phi(olo, vec![(lo, held), (plo, head)]);
++        let ohi = self.s.m.phi(latch, i32t);
++        self.s.m.set_phi(ohi, vec![(hi, held), (phi_, head)]);
++        let next = self.s.m.bin(latch, Bin::Add, i, one);
++        let more = self.s.m.cmp(latch, pred::IULT, next, lanes);
++        self.s.m.set_phi(i, vec![(zero, c), (next, latch)]);
++        self.s.m.set_phi(plo, vec![(olo0, c), (olo, latch)]);
++        self.s.m.set_phi(phi_, vec![(ohi0, c), (ohi, latch)]);
++        self.s.m.terminate(latch, Term::CondBr(more, head, done));
++        self.cur = done;
++        // From the turns, or from the rounds for lanes that skipped them.
++        let rlo = self.s.m.phi(done, i32t);
++        self.s.m.set_phi(rlo, vec![(olo, latch), (olo0, c)]);
++        let rhi = self.s.m.phi(done, i32t);
++        self.s.m.set_phi(rhi, vec![(ohi, latch), (ohi0, c)]);
++        (rlo, rhi)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::int_image_load_tests::dxil_names;
++    use super::*;
++    use crate::emit::{ATOMIC_LOCKS, ATOMIC_LOCKS_GAVE_UP_AT, SLOT_ATOMIC_LOCKS};
++
++    #[test]
++    fn metal_atomic_locks_emit_only_32_bit_atomics() {
++        assert!(ATOMIC_LOCKS.is_power_of_two());
++        assert_eq!(ATOMIC_LOCKS_GAVE_UP_AT, ATOMIC_LOCKS * 4);
++        for stage in [HwStage::Cs, HwStage::Ps] {
++            for op in ["umax", "cmpswap", "add"] {
++                let mut s = Shader::new(stage == HwStage::Ps);
++                if stage == HwStage::Cs {
++                    s.threads = Some([32, 1, 1]);
++                }
++                let c = s.entry;
++                let index = s.m.i32(7);
++                let h = s.heap_handle(c, index, false, false, (0x5002, 0x205));
++                let cs = [s.m.i32(5), s.m.i32(4), s.m.undef(s.t.i32)];
++                let i64t = s.m.int(64);
++                let value = s.m.int_const(i64t, 0x1234_5678_89ab_cdef);
++                let compare = (op == "cmpswap").then(|| s.m.int_const(i64t, 0));
++                let mut e = Emitter {
++                    s: &mut s,
++                    stage,
++                    cur: c,
++                };
++                e.locked_atomic64(h, &cs, 2, op, value, compare, op != "umax");
++                e.s.m.terminate(e.cur, Term::Ret);
++                assert_eq!(s.root_uavs.len(), 1);
++                assert_eq!(s.root_uavs[0].0, SLOT_ATOMIC_LOCKS);
++                assert_eq!(s.flags & (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64), 0);
++                let names = dxil_names(&s.finish());
++                for required in [
++                    "atomicBinOp.i32",
++                    "atomicCompareExchange.i32",
++                    "textureLoad.i32",
++                    "textureStore.i32",
++                    "barrier",
++                    "waveActiveBallot",
++                ] {
++                    assert!(
++                        names.iter().any(|n| n == &format!("dx.op.{required}")),
++                        "{stage:?} {op} {names:?}"
++                    );
++                }
++                assert!(
++                    !names
++                        .iter()
++                        .any(|n| n.starts_with("dx.op.atomic") && n.ends_with(".i64"))
++                );
++            }
++        }
++    }
++}
